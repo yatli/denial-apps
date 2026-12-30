@@ -21,6 +21,7 @@ mod dialogs;
 mod display_controls;
 mod environment;
 mod fingers;
+mod gamepad;
 mod home;
 mod idle_power;
 mod input;
@@ -63,8 +64,8 @@ use denial_look_gpui::{
 };
 use gpui::{
     AnyElement, App, AsyncApp, Context, Div, ElementId, Entity, FocusHandle, Focusable, Font,
-    KeyboardInset, ListState, ScrollHandle, SharedString, Stateful, Subscription, Task, WeakEntity, Window,
-    actions, div, prelude::*, px,
+    KeyDownEvent, KeyboardInset, ListState, ScrollHandle, SharedString, Stateful, Subscription, Task,
+    WeakEntity, Window, actions, div, prelude::*, px,
 };
 
 use crate::about;
@@ -76,6 +77,7 @@ use crate::clock;
 use crate::country;
 use crate::denial;
 use crate::fingerprint;
+use crate::gamepad_service::{self, FocusInput};
 use crate::location;
 use crate::mobile;
 use crate::values::Values;
@@ -439,6 +441,7 @@ impl Keyboard {
 type OnPick = Rc<dyn Fn(&mut Settings, usize, &mut Window, &mut Context<Settings>)>;
 /// What runs when a dialog is confirmed.
 type OnConfirm = Rc<dyn Fn(&mut Settings, &mut Window, &mut Context<Settings>)>;
+type SidebarBounds = Rc<std::cell::RefCell<HashMap<&'static str, gpui::Bounds<gpui::Pixels>>>>;
 
 /// A dialog on the gesture zone, over the dimmed screen.
 #[derive(Clone)]
@@ -778,6 +781,12 @@ pub struct Settings {
     search: Entity<TextInput>,
     /// The home screen's top group holds the search field.
     searching: bool,
+    nav_modality: bool,
+    search_focused: bool,
+    sidebar_selected: Option<&'static str>,
+    sidebar_bounds: SidebarBounds,
+    dialog_choice: usize,
+    pick_scroll: ScrollHandle,
     permissions: permissions::Permissions,
     plugins: plugins::Plugins,
     plugin_options: plugin_options::PluginOptions,
@@ -792,6 +801,8 @@ pub struct Settings {
     environment_name: Entity<TextInput>,
     environment_value: Entity<TextInput>,
     shortcuts: shortcuts::Shortcuts,
+    gamepad: gamepad::Gamepad,
+    _gamepad_service: Task<()>,
     /// The first-start tour, when this is Welcome and not Settings.
     welcome: Option<welcome::Welcome>,
     expanded_sections: HashSet<&'static str>,
@@ -941,6 +952,87 @@ pub struct Settings {
     _subscriptions: Vec<Subscription>,
 }
 
+fn step_choice(current: usize, count: usize, forward: bool) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    if current >= count {
+        return if forward { 0 } else { count - 1 };
+    }
+    if forward {
+        (current + 1) % count
+    } else {
+        (current + count - 1) % count
+    }
+}
+
+fn sidebar_step(current: usize, count: usize, up: bool) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    if up {
+        current.saturating_sub(1)
+    } else {
+        (current + 1).min(count - 1)
+    }
+}
+
+fn clamp_pick(picked: usize, count: usize) -> usize {
+    picked.min(count)
+}
+
+fn pick_selection(choice: usize, count: usize) -> Option<usize> {
+    (choice < count).then_some(choice)
+}
+
+fn reveal_delta(top: f32, bottom: f32, view_top: f32, view_bottom: f32, margin: f32) -> f32 {
+    let height = (view_bottom - view_top).max(0.0);
+    let margin = margin.clamp(0.0, height / 2.0);
+    let inner_top = view_top + margin;
+    let inner_bottom = view_bottom - margin;
+    if top < inner_top {
+        top - inner_top
+    } else if bottom > inner_bottom {
+        bottom - inner_bottom
+    } else {
+        0.0
+    }
+}
+
+fn reveal_scroll(
+    scroll: &ScrollHandle,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    margin: f32,
+) -> Option<f32> {
+    let viewport = scroll.bounds();
+    if f32::from(viewport.size.height) <= 0.0 || f32::from(scroll.max_offset().y) <= 0.0 {
+        return None;
+    }
+    let offset = f32::from(scroll.offset().y);
+    let delta = reveal_delta(
+        f32::from(bounds.top()),
+        f32::from(bounds.bottom()),
+        f32::from(viewport.top()),
+        f32::from(viewport.bottom()),
+        margin,
+    );
+    if delta.abs() <= 0.5 {
+        return None;
+    }
+    let max = f32::from(scroll.max_offset().y);
+    let target = (offset - delta).clamp(-max, 0.0);
+    ((target - offset).abs() > 0.5).then_some(target)
+}
+
+fn shift_bounds<K: Eq + std::hash::Hash>(
+    map: &Rc<std::cell::RefCell<HashMap<K, gpui::Bounds<gpui::Pixels>>>>,
+    dy: f32,
+) {
+    for bound in map.borrow_mut().values_mut() {
+        bound.origin.y = bound.origin.y + px(dy);
+    }
+}
+
 impl Focusable for Settings {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -1088,6 +1180,15 @@ impl Settings {
                 |this, _, _: &Submitted, window, cx| this.submit_dialog(window, cx),
             ),
         ];
+        let search_handle = search.read(cx).focus_handle(cx);
+        subscriptions.push(cx.on_focus(&search_handle, window, |this, _, cx| {
+            this.search_focused = true;
+            cx.notify();
+        }));
+        subscriptions.push(cx.on_blur(&search_handle, window, |this, _, cx| {
+            this.search_focused = false;
+            cx.notify();
+        }));
         // A tone being tried stops as the person turns to something else.
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
@@ -1121,6 +1222,13 @@ impl Settings {
             motion: look.tween(0),
         };
         let welcome_state = welcome.then(|| welcome::Welcome::new(&look));
+        let gamepad_service = if welcome {
+            Task::ready(())
+        } else {
+            cx.spawn_in(window, async move |this, cx| {
+                gamepad_service::follow(this, cx).await
+            })
+        };
         let mut settings = Self {
             look,
             input,
@@ -1129,6 +1237,12 @@ impl Settings {
             values: Values::load(),
             search,
             searching: false,
+            nav_modality: false,
+            search_focused: false,
+            sidebar_selected: None,
+            sidebar_bounds: Rc::new(std::cell::RefCell::new(HashMap::new())),
+            dialog_choice: 0,
+            pick_scroll: ScrollHandle::new(),
             permissions: permissions::Permissions::default(),
             plugins: plugins::Plugins::default(),
             plugin_options: plugin_options::PluginOptions::default(),
@@ -1141,6 +1255,8 @@ impl Settings {
             environment_name,
             environment_value,
             shortcuts: shortcuts::Shortcuts::default(),
+            gamepad: gamepad::Gamepad::default(),
+            _gamepad_service: gamepad_service,
             welcome: welcome_state,
             expanded_sections: HashSet::new(),
             cursors: cursor::Cursors::default(),
@@ -1450,6 +1566,9 @@ impl Settings {
         if screen == self.screen {
             return;
         }
+        if let Screen::Page(page) = screen {
+            self.sidebar_selected = Some(page.id);
+        }
         if let Some(Dialog::RecordShortcut { _recording, .. }) = self.dialog.shown_mut() {
             *_recording = None;
         }
@@ -1489,6 +1608,7 @@ impl Settings {
         self.follow_developer(cx);
         self.follow_profile(cx);
         self.follow_shortcuts(cx);
+        self.follow_gamepad(cx);
         self.follow_volume(cx);
         self.follow_tones(cx);
         self.follow_slots(cx);
@@ -1680,9 +1800,7 @@ impl Settings {
             Screen::Zones | Screen::Countries | Screen::WeatherCountries => {
                 catalog::page("time").map_or(Screen::Home, Screen::Page)
             }
-            Screen::PushApps => {
-                catalog::page("notifications").map_or(Screen::Home, Screen::Page)
-            }
+            Screen::PushApps => catalog::page("notifications").map_or(Screen::Home, Screen::Page),
             Screen::SuggestionLanguages | Screen::KeyboardLayouts => {
                 catalog::page("language").map_or(Screen::Home, Screen::Page)
             }
@@ -1708,25 +1826,277 @@ impl Settings {
         }
     }
 
+    fn search_captures_back(&self, window: &Window, cx: &App) -> bool {
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        let search_active = self.searching
+            || (self.wide && (search_focused || !self.search.read(cx).text().is_empty()));
+        search_active && (self.screen == Screen::Home || search_focused)
+    }
+
     /// Denial's Back gesture, Escape and the top group's back button: undoes
     /// the innermost state. A dialog closes; then search ends and its field
     /// clears; then a screen goes back to the one it came from; at home, the
     /// window closes.
+    fn back_action(&mut self, action: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome.is_none() {
+            self.nav_modality = true;
+        }
+        self.back(action, window, cx);
+    }
+
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         if self.welcome.is_some() {
             self.welcome_back(cx);
         } else if self.dialog.is_open() {
             self.dismiss(window, cx);
-        } else if (self.searching || (self.wide && !self.search.read(cx).text().is_empty()))
-            && (self.screen == Screen::Home
-                || self.search.read(cx).focus_handle(cx).is_focused(window))
-        {
+        } else if self.search_captures_back(window, cx) {
             self.end_search(window, cx);
         } else if self.screen == Screen::Home {
             window.remove_window();
         } else {
+            let selected = self.selected_page();
             let parent = Self::parent(&self.screen);
+            let mut reveal = None;
+            if parent == Screen::Home
+                && let Some(id) = selected
+            {
+                self.sidebar_selected = Some(id);
+                reveal = Some(id);
+            }
             self.open_at(parent, true, window, cx);
+            if let Some(id) = reveal {
+                self.reveal_sidebar(id);
+            }
+        }
+    }
+
+    fn reveal_sidebar(&mut self, page_id: &'static str) {
+        let bounds = self.sidebar_bounds.borrow().get(page_id).copied();
+        let scroll = self.scroll(&Screen::Home);
+        if let Some(bounds) = bounds {
+            if let Some(target) = reveal_scroll(&scroll, bounds, 10.0) {
+                let offset = f32::from(scroll.offset().y);
+                scroll.set_offset(gpui::point(px(0.), px(target)));
+                shift_bounds(&self.sidebar_bounds, target - offset);
+            }
+        } else if let Some(group) = Self::home_group_index(page_id) {
+            scroll.scroll_to_item(group);
+        }
+    }
+
+    fn home_pages() -> Vec<&'static Page> {
+        catalog::listed()
+            .filter(|page| !matches!(page.content, Content::Unavailable))
+            .collect()
+    }
+
+    fn home_group_index(page_id: &str) -> Option<usize> {
+        catalog::GROUPS
+            .iter()
+            .filter(|group| group.pages.iter().any(catalog::shown))
+            .position(|group| group.pages.iter().any(|page| page.id == page_id))
+    }
+
+    fn sidebar_focus(&self, cx: &App) -> Option<&'static str> {
+        if self.screen != Screen::Home || !self.nav_modality || self.search_focused {
+            return None;
+        }
+        if self.searching || !self.search.read(cx).text().trim().is_empty() {
+            return None;
+        }
+        let pages = Self::home_pages();
+        if let Some(id) = self.sidebar_selected
+            && pages.iter().any(|page| page.id == id)
+        {
+            return Some(id);
+        }
+        pages.first().map(|page| page.id)
+    }
+
+    pub(crate) fn gamepad_focus(
+        &mut self,
+        input: FocusInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.welcome.is_some() {
+            return;
+        }
+        if input != FocusInput::Menu {
+            self.nav_modality = true;
+        }
+        if input == FocusInput::Accept
+            && self.dialog.is_open()
+            && !self.dialog.active().is_some_and(|dialog| {
+                matches!(dialog, Dialog::Pick { .. } | Dialog::PickApp { .. })
+            })
+        {
+            self.submit_dialog(window, cx);
+            return;
+        }
+        if input == FocusInput::Back {
+            self.back(&Back, window, cx);
+            return;
+        }
+        self.apply_focus_input(input, window, cx);
+    }
+
+    fn nav_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome.is_some() {
+            return;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control
+            || modifiers.alt
+            || modifiers.shift
+            || modifiers.platform
+            || modifiers.function
+        {
+            return;
+        }
+        let input = match event.keystroke.key.as_str() {
+            "up" => FocusInput::Up,
+            "down" => FocusInput::Down,
+            "left" => FocusInput::Left,
+            "right" => FocusInput::Right,
+            "enter" | "return" => FocusInput::Accept,
+            "backspace" => FocusInput::Delete,
+            _ => return,
+        };
+        if self.apply_focus_input(input, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn apply_focus_input(
+        &mut self,
+        input: FocusInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.welcome.is_some() || input == FocusInput::Menu {
+            return false;
+        }
+        self.nav_modality = true;
+        let key = match input {
+            FocusInput::Up => "up",
+            FocusInput::Down => "down",
+            FocusInput::Left => "left",
+            FocusInput::Right => "right",
+            FocusInput::Accept => "enter",
+            FocusInput::Back | FocusInput::Delete => {
+                self.back(&Back, window, cx);
+                return true;
+            }
+            FocusInput::Menu => return false,
+        };
+        if self.dialog.is_open() {
+            return self.nav_dialog_key(key, window, cx);
+        }
+        if self.screen.is_page("gamepad") {
+            self.gamepad_key(key, window, cx)
+        } else if self.screen == Screen::Home {
+            self.sidebar_key(key, window, cx)
+        } else {
+            false
+        }
+    }
+
+    fn scroll_pick_to(&mut self, choice: usize, count: usize) {
+        const ROW: f32 = denial_look::mobile::TOUCH;
+        let viewport = (self.window_pixels.1 as f32 / self.scale * 0.6).min(420.0);
+        let max = (count as f32 * ROW - viewport).max(0.0);
+        if max <= 0.0 {
+            return;
+        }
+        let offset = f32::from(self.pick_scroll.offset().y);
+        let top = choice as f32 * ROW;
+        let bottom = top + ROW;
+        let mut target = offset;
+        if top < -offset {
+            target = -top;
+        } else if bottom > viewport - offset {
+            target = viewport - bottom;
+        }
+        let target = target.clamp(-max, 0.0);
+        if (target - offset).abs() > 0.5 {
+            self.pick_scroll.set_offset(gpui::point(px(0.), px(target)));
+        }
+    }
+
+    fn dialog_choices(&self) -> Option<usize> {
+        match self.dialog.active()? {
+            Dialog::Pick { options, .. } => Some(options.len()),
+            Dialog::PickApp { apps, .. } => Some(apps.len()),
+            _ => None,
+        }
+    }
+
+    fn nav_dialog_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let active = self
+            .dialog
+            .active()
+            .is_some_and(|dialog| matches!(dialog, Dialog::Pick { .. } | Dialog::PickApp { .. }));
+        let confirm = self
+            .dialog
+            .active()
+            .is_some_and(|dialog| matches!(dialog, Dialog::Confirm { .. }));
+        match key {
+            "up" | "down" if active => {
+                let Some(count) = self.dialog_choices() else {
+                    return false;
+                };
+                if count == 0 {
+                    return false;
+                }
+                self.dialog_choice = step_choice(self.dialog_choice, count, key == "down");
+                self.scroll_pick_to(self.dialog_choice, count);
+                cx.notify();
+                true
+            }
+            "enter" | "return" if active => {
+                if let Some(count) = self.dialog_choices()
+                    && let Some(choice) = pick_selection(self.dialog_choice, count)
+                {
+                    self.pick(choice, window, cx);
+                }
+                true
+            }
+            "enter" | "return" if confirm => {
+                self.submit_dialog(window, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn sidebar_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.searching || !self.search.read(cx).text().trim().is_empty() {
+            return false;
+        }
+        let pages = Self::home_pages();
+        if pages.is_empty() {
+            return false;
+        }
+        let current = self
+            .sidebar_focus(cx)
+            .and_then(|id| pages.iter().position(|page| page.id == id))
+            .unwrap_or(0);
+        match key {
+            "up" | "down" => {
+                let next = sidebar_step(current, pages.len(), key == "up");
+                let next_id = pages[next].id;
+                self.sidebar_selected = Some(next_id);
+                self.reveal_sidebar(next_id);
+                cx.notify();
+                true
+            }
+            "enter" | "return" => {
+                let page = pages[current];
+                self.open(Screen::Page(page), window, cx);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1824,6 +2194,28 @@ impl Settings {
     fn show(&mut self, dialog: Dialog, cx: &mut Context<Self>) {
         if let Some(Dialog::RecordShortcut { _recording, .. }) = self.dialog.shown_mut() {
             *_recording = None;
+        }
+        let pick_count = match &dialog {
+            Dialog::Pick {
+                options, picked, ..
+            } => {
+                self.dialog_choice = clamp_pick(*picked, options.len());
+                Some(options.len())
+            }
+            Dialog::PickApp { apps, .. } => {
+                self.dialog_choice = 0;
+                Some(apps.len())
+            }
+            _ => {
+                self.dialog_choice = 0;
+                None
+            }
+        };
+        if let Some(count) = pick_count {
+            self.pick_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            if self.dialog_choice < count {
+                self.scroll_pick_to(self.dialog_choice, count);
+            }
         }
         self.dialog.open_with(dialog, motion::DIM, &self.look);
         cx.notify();
@@ -1938,7 +2330,7 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         match screen {
-            Screen::Home => self.home(None, layer, cx),
+            Screen::Home => self.home(None, self.sidebar_focus(cx), layer, cx),
             Screen::Page(page) => match page.content {
                 Content::Settings(sections) if page.id == "sound" => {
                     let mut parts = self.page(sections, layer, cx);
@@ -1982,6 +2374,7 @@ impl Settings {
                     parts
                 }
                 Content::Input => self.input_page(layer, cx),
+                Content::Gamepad => self.gamepad_page(layer, cx),
                 Content::Permissions => self.permissions_page(layer, cx),
                 Content::Plugins => self.plugins_page(layer, cx),
                 Content::Developer => self.developer_page(layer, cx),
@@ -2073,9 +2466,11 @@ impl Settings {
                 // over it, so a tap that closes the dialog never also moves
                 // the slider or presses the row under the finger.
                 .when(self.dialog.is_open(), |layer_div| {
-                    layer_div.child(modal_layer(0.0).id("dialog-dim").on_click(
-                        cx.listener(|this, _, window, cx| this.dismiss(window, cx)),
-                    ))
+                    layer_div.child(
+                        modal_layer(0.0)
+                            .id("dialog-dim")
+                            .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
+                    )
                 })
                 .child(self.bottom_zone(bottom_inset(self.keyboard.height(now)), now, cx))
                 .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)));
@@ -2096,8 +2491,9 @@ impl Settings {
         let parts = self.screen_parts(screen, layer, width, cx);
         let sliding = self.arrival.gone(now).is_some();
         let this = cx.entity().downgrade();
+        let focus_rows_kept = screen.is_page("gamepad") || matches!(screen, Screen::Home);
         div()
-            .cull_offscreen()
+            .when(!focus_rows_kept, |div| div.cull_offscreen())
             // A scroll shows the last frame moved, translating both the list
             // and the top group without re-rendering. Skip during slide
             // transitions and on the leaving layer, which are not scrolling and
@@ -2154,12 +2550,9 @@ impl Settings {
             .children(notice);
         match self.dialog.shown() {
             // On the window's edge, the whole width.
-            Some(dialog) => zone.child(self.dialog_sheet(
-                dialog,
-                self.dialog.progress(now),
-                inset,
-                cx,
-            )),
+            Some(dialog) => {
+                zone.child(self.dialog_sheet(dialog, self.dialog.progress(now), inset, cx))
+            }
             None => zone
                 .px(px(INSET))
                 .pb(px(inset))
@@ -2335,9 +2728,14 @@ impl Settings {
         }
     }
 
-    fn wide_scroll(id: &'static str, scroll: &ScrollHandle, bottom: f32) -> Stateful<Div> {
+    fn wide_scroll(
+        id: &'static str,
+        scroll: &ScrollHandle,
+        bottom: f32,
+        cull: bool,
+    ) -> Stateful<Div> {
         div()
-            .cull_offscreen()
+            .when(cull, |div| div.cull_offscreen())
             .id(id)
             .flex_1()
             .min_h_0()
@@ -2394,6 +2792,7 @@ impl Settings {
         };
         let home_scroll = self.scroll(&Screen::Home);
         let selected = self.selected_page();
+        let focused = self.sidebar_focus(cx);
         let bottom = INSET + self.keyboard.height(now);
         let dim = denial_look::lerp(1.0, motion::DIM_ALPHA, self.dim(now));
         let page_width = (width - SIDEBAR_WIDTH).min(DETAIL_MAX_WIDTH);
@@ -2417,8 +2816,8 @@ impl Settings {
                 self.marked(
                     "list-pane",
                     &home_scroll,
-                    Self::wide_scroll("sidebar-pages", &home_scroll, bottom).children(
-                        self.home(selected, Layer::Shown, cx)
+                    Self::wide_scroll("sidebar-pages", &home_scroll, bottom, false).children(
+                        self.home(selected, focused, Layer::Shown, cx)
                             .into_iter()
                             .enumerate()
                             // Only launch moves the list's islands.
@@ -2492,7 +2891,7 @@ impl Settings {
                 self.marked(
                     "page-pane",
                     &scroll,
-                    Self::wide_scroll(screen.key(), &scroll, bottom)
+                    Self::wide_scroll(screen.key(), &scroll, bottom, !screen.is_page("gamepad"))
                         .when(opened, |pane| pane.pt_0())
                         .child(
                             div()
@@ -2597,7 +2996,16 @@ impl Settings {
             .relative()
             .key_context("Settings")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::back))
+            .capture_any_mouse_down(cx.listener(
+                |this, _: &gpui::MouseDownEvent, _, cx| {
+                    if this.nav_modality {
+                        this.nav_modality = false;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_action(cx.listener(Self::back_action))
+            .on_key_down(cx.listener(Self::nav_key))
             .bg(backing(&self.look))
             .font(self.font.clone())
             .text_color(solid(self.look.palette.foreground));

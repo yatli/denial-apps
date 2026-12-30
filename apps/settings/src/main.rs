@@ -13,6 +13,8 @@ mod developer;
 mod diagnostics;
 mod droidloom;
 mod fingerprint;
+mod gamepad;
+mod gamepad_service;
 mod glibc;
 mod instance;
 mod language;

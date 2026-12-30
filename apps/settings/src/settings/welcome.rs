@@ -206,7 +206,7 @@ impl Settings {
             .child(self.marked(
                 "welcome-pane",
                 &scroll,
-                Self::wide_scroll(SCROLLS[step], &scroll, INSET).child(page),
+                Self::wide_scroll(SCROLLS[step], &scroll, INSET, true).child(page),
             ))
             .child(
                 div()

@@ -435,6 +435,18 @@ the shortcuts as they are bound now, the window layout, the look, and how to
 support Denial. The layout and the look change the desktop as they are
 picked, through the settings their pages use.
 
+Gamepad (`src/gamepad.rs`, `src/settings/gamepad.rs`) edits the controller
+layout read from `$XDG_CONFIG_HOME/denial/gamepad.json` (or
+`~/.config/denial/gamepad.json`). It renders the CC0 Xbox 360 SVG
+(`assets/xbox-controller.svg`, Jishenaz) through the colour image pipeline,
+with transparent control hotspots and binding leaders, four layers (Normal,
+Overlay, OSK, Navigation), Mode and Control Center chords (two distinct buttons
+from A/B/X/Y/LB/RB/L3/R3/Select/Start/Mode), Swap A/B, deadzone, per-app mode
+overrides, Reset/Import/Export and debounced atomic autosave. Schema v5 adds
+`control_center_chord`, `app_drawer`/`control_center`; older layouts migrate.
+Settings also declares itself a focus-aware gamepad `ui` on
+`$XDG_RUNTIME_DIR/denial/gamepad.sock`.
+
 Finishing the tour, or leaving it at its first step, writes
 `$XDG_CONFIG_HOME/denial/welcome` and closes it (`src/welcome.rs`). Denial
 starts `settings --welcome --autostart` with every desktop session; with

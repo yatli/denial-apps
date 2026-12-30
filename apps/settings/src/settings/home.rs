@@ -4,7 +4,7 @@
 use denial_look::INSET;
 use denial_look::words::fill;
 use denial_look_gpui::say;
-use denial_look_gpui::{Icon, control_fill, icon, island, solid};
+use denial_look_gpui::{Icon, color, control_fill, icon, island, solid};
 use gpui::{Context, Div, SharedString, div, prelude::*, px};
 
 use super::parts::{ICON, ROW_GAP, TILE};
@@ -15,12 +15,17 @@ use crate::catalog::{self, Content, GROUPS, Page, Sub};
 /// `TILE`, which leaves the names more of the list's width.
 const HOME_TILE: f32 = 40.0;
 
+pub(super) fn row_child_index(lead: usize, ix: usize) -> usize {
+    lead + ix * 2
+}
+
 impl Settings {
     /// The home screen's islands, top to bottom: the groups, or what search
     /// finds.
     pub(super) fn home(
         &self,
         selected: Option<&str>,
+        focused: Option<&str>,
         layer: Layer,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
@@ -42,50 +47,58 @@ impl Settings {
                     return None;
                 }
                 let count = pages.len();
-                let rows = pages.into_iter().enumerate().map(|(ix, page)| {
-                    let summary = match page.content {
-                        Content::Wifi => self.wifi_summary(),
-                        Content::Mobile => self.mobile_summary(),
-                        Content::Location => self.location_summary(),
-                        Content::Bluetooth => self.bluetooth_summary(),
-                        Content::Battery => self.battery_summary(),
-                        Content::About => self.about_summary(),
-                        Content::Storage => self.storage_summary(),
-                        Content::Plugins => self.plugins_summary(),
-                        Content::Developer => self.developer_summary(),
-                        Content::Android(_) => Some(self.android_summary()),
-                        Content::Monitor(_) => self.monitor_summary(),
-                        Content::Settings(_)
-                        | Content::Apps(_)
-                        | Content::AboutDenial
-                        | Content::Lights
-                        | Content::Color
-                        | Content::Display
-                        | Content::OutputConfiguration
-                        | Content::Input
-                        | Content::Permissions
-                        | Content::Profile
-                        | Content::Environment
-                        | Content::Shortcuts
-                        | Content::Hidden(_)
-                        | Content::Unavailable => None,
-                    };
-                    // Beside a page a row says only what it found: the
-                    // page's own description does not fit the list there.
-                    let summary = if self.wide {
-                        summary
-                    } else {
-                        Some(summary.unwrap_or(page.summary.into()))
-                    };
-                    self.page_row(
-                        page,
-                        summary,
-                        (self.wide && ix == 0, ix + 1 == count),
-                        selected == Some(page.id),
-                        layer,
-                        cx,
-                    )
-                });
+                let rows: Vec<(&'static str, gpui::AnyElement)> = pages
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, page)| {
+                        let summary = match page.content {
+                            Content::Wifi => self.wifi_summary(),
+                            Content::Mobile => self.mobile_summary(),
+                            Content::Location => self.location_summary(),
+                            Content::Bluetooth => self.bluetooth_summary(),
+                            Content::Battery => self.battery_summary(),
+                            Content::About => self.about_summary(),
+                            Content::Storage => self.storage_summary(),
+                            Content::Plugins => self.plugins_summary(),
+                            Content::Developer => self.developer_summary(),
+                            Content::Android(_) => Some(self.android_summary()),
+                            Content::Monitor(_) => self.monitor_summary(),
+                            Content::Settings(_)
+                            | Content::Apps(_)
+                            | Content::AboutDenial
+                            | Content::Lights
+                            | Content::Color
+                            | Content::Display
+                            | Content::OutputConfiguration
+                            | Content::Input
+                            | Content::Permissions
+                            | Content::Profile
+                            | Content::Environment
+                            | Content::Shortcuts
+                            | Content::Gamepad
+                            | Content::Hidden(_)
+                            | Content::Unavailable => None,
+                        };
+                        let summary = if self.wide {
+                            summary
+                        } else {
+                            Some(summary.unwrap_or(page.summary.into()))
+                        };
+                        (
+                            page.id,
+                            self.page_row(
+                                page,
+                                summary,
+                                (self.wide && ix == 0, ix + 1 == count),
+                                selected == Some(page.id),
+                                focused == Some(page.id),
+                                layer,
+                                cx,
+                            )
+                            .into_any_element(),
+                        )
+                    })
+                    .collect();
                 Some(self.group(group.title, rows))
             })
             .collect()
@@ -97,7 +110,7 @@ impl Settings {
     fn group(
         &self,
         label: impl Into<SharedString>,
-        rows: impl Iterator<Item = impl IntoElement>,
+        rows: Vec<(&'static str, gpui::AnyElement)>,
     ) -> Div {
         if self.wide {
             div()
@@ -105,20 +118,36 @@ impl Settings {
                 .flex_col()
                 .gap(px(INSET))
                 .child(self.chip_row(label).pl(px(self.nav_side())))
-                .child(self.rows(island(&self.look), rows))
+                .child(self.rows(island(&self.look), 0, rows))
         } else {
-            self.rows(self.labelled(label), rows)
+            self.rows(self.labelled(label), 1, rows)
         }
     }
 
-    /// `rows` in `island`, a hairline between each two.
-    fn rows(&self, island: Div, rows: impl Iterator<Item = impl IntoElement>) -> Div {
-        rows.enumerate().fold(island, |island, (ix, row)| {
-            island
-                .when(ix > 0, |island| {
-                    island.child(self.separator(self.nav_side() + self.home_tile() + ROW_GAP))
-                })
-                .child(row)
+    fn rows(
+        &self,
+        mut island: Div,
+        lead: usize,
+        rows: Vec<(&'static str, gpui::AnyElement)>,
+    ) -> Div {
+        let bounds_store = self.sidebar_bounds.clone();
+        let ids: Vec<&'static str> = rows.iter().map(|(id, _)| *id).collect();
+        for (ix, (_, row)) in rows.into_iter().enumerate() {
+            if ix > 0 {
+                island = island.child(self.separator(self.nav_side() + self.home_tile() + ROW_GAP));
+            }
+            island = island.child(row);
+        }
+        if ids.is_empty() {
+            return island;
+        }
+        island.on_children_prepainted(move |bounds, _, _| {
+            let mut store = bounds_store.borrow_mut();
+            for (ix, id) in ids.iter().enumerate() {
+                if let Some(bound) = bounds.get(row_child_index(lead, ix)) {
+                    store.insert(*id, *bound);
+                }
+            }
         })
     }
 
@@ -135,6 +164,7 @@ impl Settings {
         detail: Option<SharedString>,
         (first, last): (bool, bool),
         selected: bool,
+        focused: bool,
         layer: Layer,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
@@ -171,7 +201,11 @@ impl Settings {
         let row = self
             .nav_row(page.id, page.icon, page.title, detail, (first, last))
             .relative()
-            .children(mark);
+            .children(mark)
+            .when(focused, |row| {
+                row.bg(color(self.look.accent, 0.14))
+                    .shadow(self.focus_ring())
+            });
         if matches!(page.content, Content::Unavailable) {
             row.opacity(0.5)
         } else if layer.live() {
@@ -217,16 +251,25 @@ impl Settings {
         let mut islands = Vec::new();
         if !pages.is_empty() {
             let count = pages.len();
-            let rows = pages.iter().enumerate().map(|(ix, page)| {
-                self.page_row(
-                    page,
-                    Some(page.summary.into()),
-                    (self.wide && ix == 0, ix + 1 == count),
-                    selected == Some(page.id),
-                    layer,
-                    cx,
-                )
-            });
+            let rows: Vec<(&'static str, gpui::AnyElement)> = pages
+                .iter()
+                .enumerate()
+                .map(|(ix, page)| {
+                    (
+                        page.id,
+                        self.page_row(
+                            page,
+                            Some(page.summary.into()),
+                            (self.wide && ix == 0, ix + 1 == count),
+                            selected == Some(page.id),
+                            false,
+                            layer,
+                            cx,
+                        )
+                        .into_any_element(),
+                    )
+                })
+                .collect();
             islands.push(self.group(
                 fill("Pages · {count}", &[("count", &count.to_string())]),
                 rows,
@@ -234,7 +277,7 @@ impl Settings {
         }
         if !settings.is_empty() {
             let count = settings.len();
-            let rows = settings
+            let rows: Vec<(&'static str, gpui::AnyElement)> = settings
                 .iter()
                 .enumerate()
                 .map(|(ix, (page, section, item))| {
@@ -251,7 +294,7 @@ impl Settings {
                     );
                     let page = *page;
                     let (disclosure, sub) = (section.disclosure, section.screen);
-                    if layer.live() {
+                    let row = if layer.live() {
                         let row = self.tappable(row, cx, move |this, window, cx| {
                             if let Some(title) = disclosure
                                 && this.expanded_sections.insert(title)
@@ -271,8 +314,10 @@ impl Settings {
                         self.hovered(row)
                     } else {
                         row
-                    }
-                });
+                    };
+                    (item.key, row.into_any_element())
+                })
+                .collect();
             islands.push(self.group(
                 fill("Settings · {count}", &[("count", &count.to_string())]),
                 rows,

@@ -62,12 +62,8 @@ impl Settings {
     fn dialog_island(&self, dialog: &Dialog, cx: &mut Context<Self>) -> Stateful<Div> {
         let island = div().id("dialog").flex().flex_col();
         match dialog {
-            Dialog::Pick {
-                title,
-                options,
-                picked,
-                ..
-            } => {
+            Dialog::Pick { title, options, .. } => {
+                let chosen = super::pick_selection(self.dialog_choice, options.len());
                 let rows = options.iter().enumerate().map(|(ix, option)| {
                     let row = div()
                         .id(ix)
@@ -77,7 +73,10 @@ impl Settings {
                         .gap(px(ROW_GAP))
                         .px(px(12.))
                         .rounded(control_radius(&self.look))
-                        .child(self.radio(ix == *picked))
+                        .when(chosen == Some(ix), |row| {
+                            row.bg(color(self.look.accent, 0.16))
+                        })
+                        .child(self.radio(chosen == Some(ix)))
                         .child(say(option.clone()));
                     self.pressable(row, cx, move |this, window, cx| this.pick(ix, window, cx))
                 });
@@ -97,10 +96,12 @@ impl Settings {
                                 (self.window_pixels.1 as f32 / self.scale * 0.6).min(420.0)
                             ))
                             .overflow_y_scroll()
+                            .track_scroll(&self.pick_scroll)
                             .children(rows),
                     )
             }
             Dialog::PickApp { title, apps, .. } => {
+                let chosen = super::pick_selection(self.dialog_choice, apps.len());
                 let rows = apps.iter().enumerate().map(|(ix, (name, icon))| {
                     let picture = match icon {
                         Some(path) => img(path.clone())
@@ -115,8 +116,11 @@ impl Settings {
                         .items_center()
                         .gap(px(ROW_GAP))
                         .px(px(12.))
-                        .py(px(8.))
+                        .h(px(TOUCH))
                         .rounded(control_radius(&self.look))
+                        .when(chosen == Some(ix), |row| {
+                            row.bg(color(self.look.accent, 0.16))
+                        })
                         .child(div().flex_none().size(px(APP_ICON)).child(picture))
                         .child(div().flex_1().min_w_0().truncate().child(name.clone()));
                     self.pressable(row, cx, move |this, window, cx| this.pick(ix, window, cx))
@@ -137,6 +141,7 @@ impl Settings {
                                 (self.window_pixels.1 as f32 / self.scale * 0.6).min(420.0)
                             ))
                             .overflow_y_scroll()
+                            .track_scroll(&self.pick_scroll)
                             .children(rows),
                     )
             }
@@ -574,7 +579,7 @@ impl Settings {
     }
 
     /// Picks option `option` of the pick dialog, which closes.
-    fn pick(&mut self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick(&mut self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Dialog::Pick { pick, .. } | Dialog::PickApp { pick, .. }) =
             self.dialog.active().cloned()
         {

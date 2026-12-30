@@ -48,6 +48,7 @@ pub enum Content {
     Color,
     OutputConfiguration,
     Input,
+    Gamepad,
     Permissions,
     Profile,
     Environment,
@@ -403,6 +404,13 @@ pub static GROUPS: &[Group] = &[
                 icon: Icon::Mouse,
                 summary: "Keyboard layouts, mouse, touchpad",
                 content: Content::Input,
+            },
+            Page {
+                id: "gamepad",
+                title: "Gamepad",
+                icon: Icon::Gamepad,
+                summary: "Controller layout, layers, mode switch, pointer",
+                content: Content::Gamepad,
             },
             Page {
                 id: "layout",
@@ -1804,6 +1812,7 @@ pub fn items() -> impl Iterator<Item = (&'static Page, &'static Section, &'stati
             | Content::Profile
             | Content::Environment
             | Content::Shortcuts
+            | Content::Gamepad
             | Content::Plugins
             | Content::Developer
             | Content::About

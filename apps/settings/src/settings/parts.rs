@@ -17,6 +17,14 @@ use denial_look_gpui::input::{TextInput, press_anywhere};
 
 /// Size of an icon in a button.
 pub(super) const ICON: f32 = 22.0;
+fn focus_ring_shadows(accent: u32) -> Vec<gpui::BoxShadow> {
+    vec![
+        gpui::BoxShadow::new(px(0.), px(0.), solid(accent))
+            .spread_radius(px(2.))
+            .inset(),
+    ]
+}
+
 /// A row's padding from its island's edge.
 pub(super) const ROW_PAD: f32 = 16.0;
 /// Between a row's icon tile and its text.
@@ -660,6 +668,10 @@ impl Settings {
         div().flex_none().child(toggle)
     }
 
+    pub(super) fn focus_ring(&self) -> Vec<gpui::BoxShadow> {
+        focus_ring_shadows(self.look.accent)
+    }
+
     /// `element` with its press and `action`, on the shown screen.
     pub(super) fn live(
         &self,
@@ -673,5 +685,23 @@ impl Settings {
         } else {
             element
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_ring_is_an_inset_outline() {
+        let ring = focus_ring_shadows(0x6B3F73);
+        assert_eq!(ring.len(), 1);
+        assert!(
+            ring[0].inset,
+            "must not paint a fill behind translucent controls"
+        );
+        assert_eq!(ring[0].spread_radius, px(2.));
+        assert_eq!(ring[0].blur_radius, px(0.));
+        assert_eq!(ring[0].offset, gpui::point(px(0.), px(0.)));
     }
 }
